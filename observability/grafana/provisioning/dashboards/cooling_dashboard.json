@@ -1,0 +1,17 @@
+
+{
+  "annotations": {"list": []},
+  "panels": [
+    {"type": "timeseries", "title": "Global Temp (C)",
+     "targets": [{"expr": "cooling_system_global_temp_celsius"}]},
+    {"type": "timeseries", "title": "Cabinet Temps",
+     "targets": [{"expr": "cabinet_temperature_celsius"}]},
+    {"type": "stat", "title": "NATS Out - Sensor",
+     "targets": [{"expr": "sum(increase(nats_messages_total{agent='sensor',direction='out'}[5m]))"}]},
+    {"type": "timeseries", "title": "LLM Latency",
+     "targets": [{"expr": "histogram_quantile(0.95, sum(rate(llm_request_duration_seconds_bucket[5m])) by (le))"}]}
+  ],
+  "schemaVersion": 38,
+  "title": "Cooling System Overview",
+  "time": {"from": "now-15m","to": "now"}
+}

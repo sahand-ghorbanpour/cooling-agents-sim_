@@ -1,0 +1,132 @@
+
+version: "3.9"
+services:
+  nats:
+    image: nats:2.10.14
+    command: "-js -sd /data"
+    ports: ["4222:4222","8222:8222"]
+    volumes: ["nats-data:/data"]
+
+  redis:
+    image: redis:7
+    ports: ["6379:6379"]
+
+  prometheus:
+    image: prom/prometheus
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["9090:9090"]
+
+  loki:
+    image: grafana/loki:2.9.0
+    command: -config.file=/etc/loki/loki-config.yml
+    volumes:
+      - ./observability/loki-config.yml:/etc/loki/loki-config.yml:ro
+    ports: ["3100:3100"]
+
+  tempo:
+    image: grafana/tempo:2.5.0
+    command: ["-config.file=/etc/tempo/tempo-config.yml"]
+    volumes:
+      - ./observability/tempo-config.yml:/etc/tempo/tempo-config.yml:ro
+    ports: ["3200:3200","4317:4317"]
+
+  grafana:
+    image: grafana/grafana:10.4.2
+    environment:
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning
+    ports: ["3000:3000"]
+
+  influxdb:
+    image: influxdb:2.7
+    environment:
+      - DOCKER_INFLUXDB_INIT_MODE=setup
+      - DOCKER_INFLUXDB_INIT_USERNAME=admin
+      - DOCKER_INFLUXDB_INIT_PASSWORD=admin123
+      - DOCKER_INFLUXDB_INIT_ORG=dc
+      - DOCKER_INFLUXDB_INIT_BUCKET=telemetry
+      - DOCKER_INFLUXDB_INIT_ADMIN_TOKEN=dev-token
+    ports: ["8086:8086"]
+    volumes:
+      - influx-data:/var/lib/influxdb2
+
+  llm-gateway:
+    image: python:3.11
+    working_dir: /app
+    volumes: ["./:/app"]
+    command: bash -c "pip install -r requirements.txt && uvicorn services.llm_gateway.main:app --host 0.0.0.0 --port 8000"
+    environment:
+      - METRICS_PORT=9002
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://tempo:4317
+    depends_on: [tempo]
+
+  guardrails:
+    image: python:3.11
+    working_dir: /app
+    volumes: ["./:/app"]
+    command: bash -c "pip install -r requirements.txt && uvicorn services.guardrails.main:app --host 0.0.0.0 --port 8001"
+    environment:
+      - METRICS_PORT=9003
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://tempo:4317
+    depends_on: [tempo]
+
+  mcp-math:
+    image: python:3.11
+    working_dir: /app
+    volumes: ["./:/app"]
+    command: bash -c "pip install -r requirements.txt && uvicorn services.mcp_math.main:app --host 0.0.0.0 --port 7000"
+    environment:
+      - METRICS_PORT=9004
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://tempo:4317
+    depends_on: [tempo]
+
+  langgraph-studio:
+    image: python:3.11
+    working_dir: /app
+    volumes: ["./:/app"]
+    command: bash -c "pip install -r requirements.txt && python -c 'from common.metrics import init_metrics; init_metrics(9001)' && langgraph dev --config langgraph.json"
+    environment:
+      - METRICS_PORT=9001
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://tempo:4317
+    ports: ["2024:2024"]
+    depends_on: [tempo]
+
+  nats-bridge:
+    image: python:3.11
+    working_dir: /app
+    volumes: ["./:/app"]
+    command: bash -c "pip install -r requirements.txt && python bridges/nats_bridge.py"
+    environment:
+      - BRIDGE_METRICS_PORT=9005
+      - NATS_URL=nats://nats:4222
+    depends_on: [nats, langgraph-studio]
+
+  scheduler:
+    image: python:3.11
+    working_dir: /app
+    volumes: ["./:/app"]
+    command: bash -c "pip install -r requirements.txt && python - <<'PY'\nimport asyncio, os, json, time\nfrom nats.aio.client import Client as NATS\nfrom prometheus_client import start_http_server, Counter\nstart_http_server(int(os.getenv('SCHED_METRICS_PORT','9006')))\nasync def main():\n    nc = NATS(); await nc.connect(servers=os.getenv('NATS_URL','nats://nats:4222'))\n    trig = ['dc.trigger.sensor','dc.trigger.control']\n    while True:\n        for t in trig:\n            await nc.publish(t, b'{}')\n        await asyncio.sleep(1)\nasyncio.run(main())\nPY"
+    environment:
+      - SCHED_METRICS_PORT=9006
+      - NATS_URL=nats://nats:4222
+    depends_on: [nats]
+
+  influx-writer:
+    image: python:3.11
+    working_dir: /app
+    volumes: ["./:/app"]
+    command: bash -c "pip install -r requirements.txt && python telemetry/influx_writer.py"
+    environment:
+      - INFLUX_URL=http://influxdb:8086
+      - INFLUX_TOKEN=dev-token
+      - INFLUX_ORG=dc
+      - INFLUX_BUCKET=telemetry
+      - NATS_URL=nats://nats:4222
+    depends_on: [nats, influxdb]
+
+volumes:
+  nats-data: {}
+  influx-data: {}
